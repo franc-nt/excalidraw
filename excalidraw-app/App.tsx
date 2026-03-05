@@ -92,6 +92,19 @@ import {
   STORAGE_KEYS,
   SYNC_BROWSER_TABS_TIMEOUT,
 } from "./app_constants";
+import {
+  isLoggedIn as checkIsLoggedIn,
+  apiGetMe,
+  apiGetDrawing,
+  apiUpdateDrawing,
+  apiSaveFiles,
+} from "./data/api";
+import { DrawingStore } from "./data/DrawingStore";
+import { AuthDialog } from "./components/AuthDialog";
+import { DrawingsDashboard } from "./components/DrawingsDashboard";
+import "./components/DrawingsDashboard.scss";
+
+import type { ApiUser } from "./data/api";
 import Collab, {
   collabAPIAtom,
   isCollaboratingAtom,
@@ -696,6 +709,12 @@ const ExcalidrawWrapper = () => {
       });
     }
 
+    // Sync to cloud API if user is logged in and has an active drawing
+    const currentDrawingId = DrawingStore.getActiveDrawingId();
+    if (currentDrawingId && checkIsLoggedIn()) {
+      syncDrawingToCloud(currentDrawingId, elements, appState, files);
+    }
+
     // Render the debug scene if the debug canvas is available
     if (debugCanvasRef.current && excalidrawAPI) {
       debugRenderer(
@@ -1196,6 +1215,48 @@ const ExcalidrawWrapper = () => {
   );
 };
 
+// Cloud sync: debounced save to API when drawing changes
+const CLOUD_SYNC_TIMEOUT = 5000;
+let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+const syncDrawingToCloud = (
+  drawingId: string,
+  elements: readonly any[],
+  appState: Partial<AppState>,
+  files: BinaryFiles,
+) => {
+  if (cloudSyncTimer) {
+    clearTimeout(cloudSyncTimer);
+  }
+  cloudSyncTimer = setTimeout(async () => {
+    if (!checkIsLoggedIn() || !drawingId) {
+      return;
+    }
+    try {
+      await apiUpdateDrawing(drawingId, {
+        elements: elements as any[],
+        appState: appState as Record<string, any>,
+      });
+      // Sync files
+      const fileEntries = Object.entries(files);
+      if (fileEntries.length > 0) {
+        await apiSaveFiles(
+          drawingId,
+          fileEntries.map(([id, f]) => ({
+            id,
+            mimeType: (f as any).mimeType,
+            dataURL: (f as any).dataURL,
+          })),
+        );
+      }
+    } catch (err) {
+      console.error("Cloud sync failed:", err);
+    }
+  }, CLOUD_SYNC_TIMEOUT);
+};
+
+type AppView = "auth" | "dashboard" | "editor";
+
 const ExcalidrawApp = () => {
   const isCloudExportWindow =
     window.location.pathname === "/excalidraw-plus-export";
@@ -1203,9 +1264,130 @@ const ExcalidrawApp = () => {
     return <ExcalidrawPlusIframeExport />;
   }
 
+  const [view, setView] = useState<AppView>(() => {
+    // If there is a collaboration link or external scene, go straight to editor
+    if (
+      window.location.hash.includes("#room=") ||
+      window.location.hash.includes("#json=") ||
+      window.location.hash.includes("#url=")
+    ) {
+      return "editor";
+    }
+    // If logged in, show dashboard; otherwise show auth
+    return checkIsLoggedIn() ? "dashboard" : "auth";
+  });
+
+  const [user, setUser] = useState<ApiUser | null>(null);
+  const [activeDrawingId, setActiveDrawingId] = useState<string | null>(
+    DrawingStore.getActiveDrawingId(),
+  );
+  const [activeDrawingName, setActiveDrawingName] = useState<string>("");
+
+  // Load user on mount if logged in
+  useEffect(() => {
+    if (checkIsLoggedIn()) {
+      apiGetMe()
+        .then(setUser)
+        .catch(() => {
+          // Token invalid, go to auth
+          setView("auth");
+        });
+    }
+  }, []);
+
+  const handleAuth = (authedUser: ApiUser) => {
+    setUser(authedUser);
+    setView("dashboard");
+  };
+
+  const handleSkipAuth = () => {
+    setView("editor");
+  };
+
+  const handleOpenDrawing = async (id: string) => {
+    setActiveDrawingId(id);
+    DrawingStore.setActiveDrawingId(id);
+
+    // Load drawing from API and set into localStorage so ExcalidrawWrapper picks it up
+    try {
+      const drawing = await apiGetDrawing(id);
+      setActiveDrawingName(drawing.name);
+      // Write to localStorage so the existing initializeScene picks it up
+      localStorage.setItem(
+        STORAGE_KEYS.LOCAL_STORAGE_ELEMENTS,
+        JSON.stringify(drawing.elements || []),
+      );
+      localStorage.setItem(
+        STORAGE_KEYS.LOCAL_STORAGE_APP_STATE,
+        JSON.stringify(drawing.appState || drawing.app_state || {}),
+      );
+    } catch (err) {
+      console.error("Failed to load drawing:", err);
+    }
+
+    setView("editor");
+  };
+
+  const handleNewLocalDrawing = () => {
+    // Clear localStorage for a fresh canvas
+    localStorage.removeItem(STORAGE_KEYS.LOCAL_STORAGE_ELEMENTS);
+    localStorage.removeItem(STORAGE_KEYS.LOCAL_STORAGE_APP_STATE);
+    setActiveDrawingId(null);
+    DrawingStore.setActiveDrawingId(null);
+    setActiveDrawingName("");
+    setView("editor");
+  };
+
+  const handleBackToDashboard = () => {
+    // Force flush any pending saves
+    LocalData.flushSave();
+    setView("dashboard");
+  };
+
+  const handleLogout = () => {
+    setUser(null);
+    setActiveDrawingId(null);
+    DrawingStore.setActiveDrawingId(null);
+    setView("auth");
+  };
+
+  if (view === "auth") {
+    return (
+      <TopErrorBoundary>
+        <AuthDialog onAuth={handleAuth} onSkip={handleSkipAuth} />
+      </TopErrorBoundary>
+    );
+  }
+
+  if (view === "dashboard") {
+    return (
+      <TopErrorBoundary>
+        <DrawingsDashboard
+          user={user}
+          onOpenDrawing={handleOpenDrawing}
+          onNewLocalDrawing={handleNewLocalDrawing}
+          onLogout={handleLogout}
+        />
+      </TopErrorBoundary>
+    );
+  }
+
   return (
     <TopErrorBoundary>
       <Provider store={appJotaiStore}>
+        {checkIsLoggedIn() && (
+          <>
+            <button
+              className="back-to-dashboard"
+              onClick={handleBackToDashboard}
+            >
+              &larr; Meus Quadros
+            </button>
+            {activeDrawingName && (
+              <div className="drawing-name-display">{activeDrawingName}</div>
+            )}
+          </>
+        )}
         <ExcalidrawWrapper />
       </Provider>
     </TopErrorBoundary>
